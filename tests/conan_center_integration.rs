@@ -12,7 +12,11 @@
 //! 4. A missing package/version returning `Unknown license (conan: ...)`.
 //! 5. Trailing-slash `FELUDA_CONAN_ENDPOINT` normalization (no `//` in paths) and in-process
 //!    recipe caching (no duplicate fetches between transitive walk and license lookup).
-//! 6. Options set in the project's `configure()` choosing the transitive dependencies (#368).
+//! 6. Versions computed by the recipe (#371): `{self.version}` is replaced with the version of the
+//!    package, and any other computed version is reported as `Unknown` without a request.
+//! 7. A version range and `{self.version}` together: the recipe gets the version that the range
+//!    resolves to, not the range.
+//! 8. Options set in the project's `configure()` choosing the transitive dependencies (#368).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -113,6 +117,66 @@ class WolfsslConan(ConanFile):
     license = "GPL-2.0-or-later"
 "#;
 
+const OATPP_OPENSSL_RECIPE: &str = r#"from conan import ConanFile
+
+
+class OatppOpensslConan(ConanFile):
+    name = "oatpp-openssl"
+    license = "Apache-2.0"
+    default_options = {
+        "with_magnum": True,
+        "with_corrade": False,
+    }
+
+    def requirements(self):
+        self.requires(f"oatpp/{self.version}", transitive_headers=True)
+        if self.options.with_magnum:
+            self.requires("magnum/{}".format(self.version))
+        if self.options.with_corrade:
+            self.requires(f"corrade/{self.version}")
+"#;
+
+const OATPP_RECIPE: &str = r#"from conan import ConanFile
+
+
+class OatppConan(ConanFile):
+    name = "oatpp"
+    license = "Apache-2.0"
+"#;
+
+const MAGNUM_RECIPE: &str = r#"from conan import ConanFile
+
+
+class MagnumConan(ConanFile):
+    name = "magnum"
+    license = "MIT"
+
+    def requirements(self):
+        bx_version = self.conan_data["bx_version_mapping"][self.version]
+        self.requires(f"bx/{bx_version}")
+"#;
+
+const SPDLOG_RECIPE: &str = r#"from conan import ConanFile
+
+
+class SpdlogConan(ConanFile):
+    name = "spdlog"
+    license = "MIT"
+
+    def requirements(self):
+        fmt_version = self.conan_data["fmt_version_mapping"][self.version]
+        self.requires(f"fmt/{fmt_version}", transitive_headers=True, transitive_libs=True)
+        self.requires("bx/1.18.0")
+"#;
+
+const BX_RECIPE: &str = r#"from conan import ConanFile
+
+
+class BxConan(ConanFile):
+    name = "bx"
+    license = "BSD-2-Clause"
+"#;
+
 struct ConanStub {
     base: String,
 }
@@ -196,20 +260,65 @@ fn serve(mut stream: TcpStream) {
             "/v2/conans/cairo/1.18.0/_/_/revisions/5555555555555555/files/conanfile.py" => {
                 ("200 OK", "text/plain", CAIRO_RECIPE)
             }
-            "/v2/conans/libcurl/8.6.0/_/_/latest" => (
+            "/v2/conans/search?q=oatpp-openssl/*" => (
+                "200 OK",
+                "application/json",
+                r#"{"results":["oatpp-openssl/1.2.5","oatpp-openssl/1.3.0","oatpp-openssl/2.0.0"]}"#,
+            ),
+            "/v2/conans/oatpp-openssl/1.3.0/_/_/latest" => (
                 "200 OK",
                 "application/json",
                 r#"{"revision":"6666666666666666"}"#,
             ),
-            "/v2/conans/libcurl/8.6.0/_/_/revisions/6666666666666666/files/conanfile.py" => {
+            "/v2/conans/oatpp-openssl/1.3.0/_/_/revisions/6666666666666666/files/conanfile.py" => {
+                ("200 OK", "text/plain", OATPP_OPENSSL_RECIPE)
+            }
+            "/v2/conans/oatpp/1.3.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"7777777777777777"}"#,
+            ),
+            "/v2/conans/oatpp/1.3.0/_/_/revisions/7777777777777777/files/conanfile.py" => {
+                ("200 OK", "text/plain", OATPP_RECIPE)
+            }
+            "/v2/conans/magnum/1.3.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"8888888888888888"}"#,
+            ),
+            "/v2/conans/magnum/1.3.0/_/_/revisions/8888888888888888/files/conanfile.py" => {
+                ("200 OK", "text/plain", MAGNUM_RECIPE)
+            }
+            "/v2/conans/spdlog/1.14.1/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"9999999999999999"}"#,
+            ),
+            "/v2/conans/spdlog/1.14.1/_/_/revisions/9999999999999999/files/conanfile.py" => {
+                ("200 OK", "text/plain", SPDLOG_RECIPE)
+            }
+            "/v2/conans/bx/1.18.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"aaaaaaaaaaaaaaaa"}"#,
+            ),
+            "/v2/conans/bx/1.18.0/_/_/revisions/aaaaaaaaaaaaaaaa/files/conanfile.py" => {
+                ("200 OK", "text/plain", BX_RECIPE)
+            }
+            "/v2/conans/libcurl/8.6.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"bbbbbbbbbbbbbbbb"}"#,
+            ),
+            "/v2/conans/libcurl/8.6.0/_/_/revisions/bbbbbbbbbbbbbbbb/files/conanfile.py" => {
                 ("200 OK", "text/plain", LIBCURL_RECIPE)
             }
             "/v2/conans/wolfssl/5.6.6/_/_/latest" => (
                 "200 OK",
                 "application/json",
-                r#"{"revision":"7777777777777777"}"#,
+                r#"{"revision":"cccccccccccccccc"}"#,
             ),
-            "/v2/conans/wolfssl/5.6.6/_/_/revisions/7777777777777777/files/conanfile.py" => {
+            "/v2/conans/wolfssl/5.6.6/_/_/revisions/cccccccccccccccc/files/conanfile.py" => {
                 ("200 OK", "text/plain", WOLFSSL_RECIPE)
             }
             _ => ("404 Not Found", "text/plain", ""),
@@ -342,6 +451,114 @@ fn conan_center_v2_resolves_licenses_transitives_and_exits_on_restrictive() {
             && stats["hosts"].get("conan.io").is_none(),
         "expected no requests to public Conan Center: {stats:#?}"
     );
+}
+
+#[test]
+fn conan_dependencies_with_a_computed_version_are_reported() {
+    let stub = ConanStub::start();
+    // The version of `bx` must not depend on which recipe is read first.
+    for requires in [
+        ["oatpp-openssl/1.3.0", "spdlog/1.14.1"],
+        ["spdlog/1.14.1", "oatpp-openssl/1.3.0"],
+    ] {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("failed to create home dir");
+        let project = conan_project(dir.path(), &requires);
+
+        let output = run_feluda(&home, &project, &stub, &[]);
+        let entries = parse_report(&output);
+
+        for (name, version, license) in [
+            ("oatpp-openssl", "1.3.0", "Apache-2.0"),
+            ("oatpp", "1.3.0", "Apache-2.0"),
+            ("magnum", "1.3.0", "MIT"),
+            ("spdlog", "1.14.1", "MIT"),
+            ("fmt", "Unknown", "Unknown license (conan: fmt)"),
+            // `magnum` computes the version of `bx`, and `spdlog` names it.
+            ("bx", "1.18.0", "BSD-2-Clause"),
+        ] {
+            let entry = find_entry(&entries, name);
+            assert_eq!(entry["version"], version, "{name}");
+            assert_eq!(entry["license"], license, "{name}");
+        }
+        // `corrade` is behind an option that is off by default.
+        assert_eq!(entries.len(), 6, "unexpected report: {entries:#?}");
+
+        // 5 packages with a known version * 2 requests, and none about `fmt`.
+        let stats_text =
+            fs::read_to_string(home.join("requests.json")).expect("missing request stats");
+        let stats: Value = serde_json::from_str(&stats_text).expect("invalid request stats JSON");
+        assert_eq!(
+            stats["hosts"]["127.0.0.1"]["requests"].as_u64(),
+            Some(10),
+            "unexpected stub request tally: {stats:#?}"
+        );
+    }
+}
+
+#[test]
+fn conan_computed_version_uses_the_version_that_a_range_resolves_to() {
+    let stub = ConanStub::start();
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("failed to create home dir");
+    let project = conan_project(dir.path(), &["oatpp-openssl/[>=1.2 <2]"]);
+
+    let output = run_feluda(&home, &project, &stub, &[]);
+    let entries = parse_report(&output);
+
+    for (name, version, license) in [
+        ("oatpp-openssl", "1.3.0", "Apache-2.0"),
+        ("oatpp", "1.3.0", "Apache-2.0"),
+        ("magnum", "1.3.0", "MIT"),
+    ] {
+        let entry = find_entry(&entries, name);
+        assert_eq!(entry["version"], version, "{name}");
+        assert_eq!(entry["license"], license, "{name}");
+    }
+}
+
+#[test]
+fn computed_versions_in_the_project_conanfile_py_are_reported() {
+    let stub = ConanStub::start();
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let home = dir.path().join("home");
+    let project = dir.path().join("conan-project");
+    fs::create_dir_all(&home).expect("failed to create home dir");
+    fs::create_dir_all(&project).expect("failed to create project dir");
+    fs::write(
+        project.join("conanfile.py"),
+        r#"from conan import ConanFile
+
+
+class App(ConanFile):
+    version = "1.3.0"
+
+    def requirements(self):
+        self.requires(f"oatpp/{self.version}")
+        self.requires(f"fmt/{FMT_VERSION}")
+        self.requires("magnum/{}".format(MAGNUM_VERSION))
+        self.requires("spdlog/1.14.1")
+"#,
+    )
+    .expect("failed to write conanfile.py");
+
+    let output = run_feluda(&home, &project, &stub, &[]);
+    let entries = parse_report(&output);
+
+    for (name, version, license) in [
+        ("oatpp", "1.3.0", "Apache-2.0"),
+        ("fmt", "Unknown", "Unknown license (conan: fmt)"),
+        ("magnum", "Unknown", "Unknown license (conan: magnum)"),
+        ("spdlog", "1.14.1", "MIT"),
+        ("bx", "1.18.0", "BSD-2-Clause"),
+    ] {
+        let entry = find_entry(&entries, name);
+        assert_eq!(entry["version"], version, "{name}");
+        assert_eq!(entry["license"], license, "{name}");
+    }
+    assert_eq!(entries.len(), 5, "unexpected report: {entries:#?}");
 }
 
 #[test]

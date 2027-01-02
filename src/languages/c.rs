@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -133,6 +133,16 @@ fn resolve_c_dependencies(
     direct_deps: &[(String, String)],
     max_depth: u32,
 ) -> Vec<(String, String)> {
+    resolve_c_dependencies_using(direct_deps, max_depth, resolve_c_transitive_deps)
+}
+
+/// [`resolve_c_dependencies`] with pkg-config replaced by `resolve_children`, so a test needs no
+/// package installed and no network.
+fn resolve_c_dependencies_using(
+    direct_deps: &[(String, String)],
+    max_depth: u32,
+    resolve_children: impl Fn(&str, &str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<(String, String)> {
     log(
         LogLevel::Info,
         &format!("Resolving C dependencies (including transitive up to depth {max_depth})"),
@@ -149,13 +159,15 @@ fn resolve_c_dependencies(
         *depth_stats.entry(0u32).or_insert(0) += 1;
     }
 
-    // Queue for BFS: (package_name, version, depth)
-    let mut to_process: Vec<(String, String, u32)> = direct_deps
+    // Queue for BFS: (package_name, version, depth). FIFO, so a package is looked at its
+    // shortest distance from a direct dependency: a long path must not mark it visited before
+    // its short one is walked, which left what it needs out when it sat at `max_depth`.
+    let mut to_process: VecDeque<(String, String, u32)> = direct_deps
         .iter()
         .map(|(name, version)| (name.clone(), version.clone(), 0))
         .collect();
 
-    while let Some((name, version, depth)) = to_process.pop() {
+    while let Some((name, version, depth)) = to_process.pop_front() {
         if depth >= max_depth {
             log(
                 LogLevel::Trace,
@@ -169,7 +181,7 @@ fn resolve_c_dependencies(
             &format!("Resolving transitive dependencies for: {name} (depth {depth})"),
         );
 
-        if let Ok(transitive_deps) = resolve_c_transitive_deps(&name, &version) {
+        if let Ok(transitive_deps) = resolve_children(&name, &version) {
             log(
                 LogLevel::Trace,
                 &format!(
@@ -184,7 +196,7 @@ fn resolve_c_dependencies(
                 if !visited.contains(&dep_name) {
                     visited.insert(dep_name.clone());
                     all_dependencies.push((dep_name.clone(), dep_version.clone()));
-                    to_process.push((dep_name, dep_version, depth + 1));
+                    to_process.push_back((dep_name, dep_version, depth + 1));
                     *depth_stats.entry(depth + 1).or_insert(0) += 1;
                 }
             }
@@ -413,6 +425,237 @@ fn parse_rpm_dependencies(requires_str: &str) -> Result<Vec<(String, String)>, S
     Ok(dependencies)
 }
 
+// Split a macro call into arguments. Square brackets quote m4 text, so commas
+// and parentheses inside them do not separate or end the arguments.
+fn parse_autotools_arguments(text: &str, needed: usize) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut brackets = 0usize;
+    let mut parentheses = 0usize;
+
+    for c in text.chars() {
+        match c {
+            '[' => {
+                if brackets > 0 {
+                    current.push(c);
+                }
+                brackets += 1;
+            }
+            ']' if brackets > 0 => {
+                brackets -= 1;
+                if brackets > 0 {
+                    current.push(c);
+                }
+            }
+            ',' if brackets == 0 && parentheses == 0 => {
+                args.push(std::mem::take(&mut current));
+                if args.len() == needed {
+                    return Some(args);
+                }
+            }
+            ')' if brackets == 0 => {
+                if parentheses == 0 {
+                    args.push(current);
+                    return Some(args);
+                }
+                parentheses -= 1;
+                current.push(c);
+            }
+            '(' if brackets == 0 => {
+                parentheses += 1;
+                current.push(c);
+            }
+            _ => current.push(c),
+        }
+    }
+    None
+}
+
+fn is_autotools_identifier(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn remove_autotools_comments(content: &str) -> String {
+    let mut result = String::with_capacity(content.len());
+    for line in content.lines() {
+        let mut end = line.len();
+        if line.trim_start().starts_with('#') {
+            end = 0;
+        } else {
+            for (index, _) in line.match_indices("dnl") {
+                let before = line[..index].chars().next_back();
+                let after = line[index + 3..].chars().next();
+                let starts_word = before.is_none_or(|c| !is_autotools_identifier(c));
+                let ends_word = after.is_none_or(|c| !is_autotools_identifier(c));
+                if starts_word && ends_word {
+                    end = index;
+                    break;
+                }
+            }
+        }
+        result.push_str(&line[..end]);
+        result.push('\n');
+    }
+    result
+}
+
+fn autotools_arguments(content: &str, macro_name: &str) -> Vec<Vec<String>> {
+    let mut calls = Vec::new();
+    for (index, _) in content.match_indices(macro_name) {
+        if content[..index]
+            .chars()
+            .next_back()
+            .is_some_and(is_autotools_identifier)
+        {
+            continue;
+        }
+        let rest = content[index + macro_name.len()..].trim_start();
+        if let Some(arguments) = rest.strip_prefix('(') {
+            let needed = if macro_name == "PKG_CHECK_MODULES" {
+                2
+            } else {
+                1
+            };
+            if let Some(parsed) = parse_autotools_arguments(arguments, needed) {
+                calls.push(parsed);
+            }
+        }
+    }
+    calls
+}
+
+fn autotools_tokens(spec: &str) -> Vec<String> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() || c == ',' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            i += 1;
+        } else if matches!(c, '<' | '>' | '=' | '!') {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            let mut operator = String::new();
+            operator.push(c);
+            i += 1;
+            if c != '=' && chars.get(i) == Some(&'=') {
+                operator.push('=');
+                i += 1;
+            }
+            tokens.push(operator);
+        } else {
+            current.push(c);
+            i += 1;
+            // Keep shell substitutions together so their words are not
+            // reported as separate packages.
+            let closing = match (c, chars.get(i)) {
+                ('$', Some('(')) => Some(')'),
+                ('$', Some('{')) => Some('}'),
+                ('`', _) => Some('`'),
+                _ => None,
+            };
+            if let Some(closing) = closing {
+                if c == '$' {
+                    current.push(chars[i]);
+                    i += 1;
+                }
+                while i < chars.len() {
+                    let next = chars[i];
+                    current.push(next);
+                    i += 1;
+                    if next == closing {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn clean_autotools_name(mut name: &str) -> &str {
+    loop {
+        let trimmed = name.trim();
+        let unquoted = if trimmed.len() >= 2
+            && ((trimmed.starts_with('[') && trimmed.ends_with(']'))
+                || (trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            return trimmed;
+        };
+        name = unquoted;
+    }
+}
+
+fn is_known_autotools_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('$')
+        && !name.contains('`')
+        && !(name.len() > 1 && name.starts_with('@') && name.ends_with('@'))
+        && !matches!(name, "<" | ">" | "=" | "<=" | ">=" | "!=" | "!")
+}
+
+fn parse_autotools_packages(spec: &str) -> Vec<(String, String)> {
+    let spec = spec.trim().trim_matches(['"', '\'']).trim();
+    // Additional bracket pairs quote individual packages within the list.
+    let tokens = autotools_tokens(&spec.replace(['[', ']'], ""));
+    let mut packages = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let name = clean_autotools_name(&tokens[i]);
+        i += 1;
+        let mut version = "system".to_string();
+        if i < tokens.len()
+            && matches!(
+                tokens[i].as_str(),
+                "<" | ">" | "=" | "<=" | ">=" | "!=" | "!"
+            )
+        {
+            i += 1;
+            if i < tokens.len() {
+                let value = clean_autotools_name(&tokens[i]);
+                if is_known_autotools_name(value) {
+                    version = value.to_string();
+                }
+                i += 1;
+            }
+        }
+        if is_known_autotools_name(name) {
+            packages.push((name.to_string(), version));
+        }
+    }
+    packages
+}
+
+fn add_autotools_dependency(
+    dependencies: &mut Vec<(String, String)>,
+    dependency: (String, String),
+) {
+    if dependencies.contains(&dependency) {
+        return;
+    }
+    if let Some(existing) = dependencies.iter_mut().find(|(name, version)| {
+        name == &dependency.0 && (version == "system" || dependency.1 == "system")
+    }) {
+        if existing.1 == "system" {
+            existing.1 = dependency.1;
+        }
+        return;
+    }
+    dependencies.push(dependency);
+}
+
 fn parse_autotools_dependencies(
     project_dir: &Path,
     _config: &FeludaConfig,
@@ -430,45 +673,28 @@ fn parse_autotools_dependencies(
 
     let content = fs::read_to_string(&config_file)
         .map_err(|e| format!("Failed to read autotools config: {e}"))?;
+    let content = remove_autotools_comments(&content);
+    let content = content.replace("\\\n", " ");
 
     let mut dependencies = Vec::new();
 
-    let pkg_check_regex = Regex::new(r"PKG_CHECK_MODULES\s*\(\s*\w+\s*,\s*([^,\)]+)")
-        .map_err(|e| format!("Failed to compile PKG_CHECK_MODULES regex: {e}"))?;
-
-    for cap in pkg_check_regex.captures_iter(&content) {
-        if let Some(pkg_spec) = cap.get(1) {
-            let spec = pkg_spec
-                .as_str()
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-
-            let parts: Vec<&str> = spec.split_whitespace().collect();
-            if let Some(pkg_name) = parts.first() {
-                let version = if parts.len() > 2
-                    && (parts[1] == ">=" || parts[1] == "=" || parts[1] == ">")
-                {
-                    parts[2].to_string()
-                } else {
-                    "system".to_string()
-                };
-                dependencies.push((pkg_name.to_string(), version));
+    for args in autotools_arguments(&content, "PKG_CHECK_MODULES") {
+        if let Some(spec) = args.get(1) {
+            for dependency in parse_autotools_packages(spec) {
+                add_autotools_dependency(&mut dependencies, dependency);
             }
         }
     }
 
-    let ac_check_lib_regex = Regex::new(r"AC_CHECK_LIB\s*\(\s*([^,\)]+)")
-        .map_err(|e| format!("Failed to compile AC_CHECK_LIB regex: {e}"))?;
-
-    for cap in ac_check_lib_regex.captures_iter(&content) {
-        if let Some(lib_name) = cap.get(1) {
-            let name = lib_name
-                .as_str()
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            dependencies.push((name.to_string(), "system".to_string()));
+    for args in autotools_arguments(&content, "AC_CHECK_LIB") {
+        if let Some(library) = args.first() {
+            let name = clean_autotools_name(library);
+            if is_known_autotools_name(name) {
+                add_autotools_dependency(
+                    &mut dependencies,
+                    (name.to_string(), "system".to_string()),
+                );
+            }
         }
     }
 
@@ -607,27 +833,140 @@ mod tests {
         );
     }
 
+    fn autotools_deps(content: &str) -> Vec<(String, String)> {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("configure.ac"), content).unwrap();
+        parse_autotools_dependencies(temp_dir.path(), &FeludaConfig::default()).unwrap()
+    }
+
+    fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
+        values
+            .iter()
+            .map(|(name, version)| (name.to_string(), version.to_string()))
+            .collect()
+    }
+
     #[test]
     fn test_parse_autotools_dependencies() {
-        let temp_dir = TempDir::new().unwrap();
-        let configure_ac = temp_dir.path().join("configure.ac");
-
-        fs::write(
-            &configure_ac,
+        let result = autotools_deps(
             r#"AC_INIT([test], [1.0])
 PKG_CHECK_MODULES([GLIB], [glib-2.0 >= 2.40])
 PKG_CHECK_MODULES([GTK], [gtk+-3.0])
 AC_CHECK_LIB([z], [inflate])
 AC_CHECK_LIB([ssl], [SSL_new])
 "#,
+        );
+
+        assert_eq!(
+            result,
+            pairs(&[
+                ("glib-2.0", "2.40"),
+                ("gtk+-3.0", "system"),
+                ("z", "system"),
+                ("ssl", "system"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_autotools_mixed_quoting_and_duplicate_libraries() {
+        assert_eq!(
+            autotools_deps("PKG_CHECK_MODULES(GLIB, [glib-2.0 >= 2.40])"),
+            pairs(&[("glib-2.0", "2.40")])
+        );
+        assert_eq!(
+            autotools_deps("PKG_CHECK_MODULES(GLIB, glib-2.0 gtk+-3.0)"),
+            pairs(&[("glib-2.0", "system"), ("gtk+-3.0", "system")])
+        );
+        assert_eq!(
+            autotools_deps("AC_CHECK_LIB([z], [inflate])"),
+            pairs(&[("z", "system")])
+        );
+        assert_eq!(
+            autotools_deps(
+                r#"AC_CHECK_LIB(m, sin)
+AC_CHECK_LIB([m], [cos])"#
+            ),
+            pairs(&[("m", "system")])
+        );
+    }
+
+    #[test]
+    fn test_autotools_multiline_lists_and_quoted_punctuation() {
+        let result = autotools_deps(
+            r#"PKG_CHECK_MODULES(
+    [DEPS],
+    [glib-2.0 >= 2.40, gtk+-3.0
+     libxml-2.0<2.12, sqlite3],
+    [echo "found, (yes)"],
+    [exit 1]
+)
+AS_IF([test -n "$need_z"], [PKG_CHECK_MODULES([ZLIB], [zlib])])
+PKG_CHECK_MODULES([NESTED], [[openssl >= 1.1.1] [libcurl]])
+PKG_CHECK_MODULES([LEGACY], "libffi >= 3.0")
+"#,
+        );
+        assert_eq!(
+            result,
+            pairs(&[
+                ("glib-2.0", "2.40"),
+                ("gtk+-3.0", "system"),
+                ("libxml-2.0", "2.12"),
+                ("sqlite3", "system"),
+                ("zlib", "system"),
+                ("openssl", "1.1.1"),
+                ("libcurl", "system"),
+                ("libffi", "3.0"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_autotools_ignores_comments_and_dynamic_names() {
+        let result = autotools_deps(
+            r#"dnl AC_CHECK_LIB([ignored1], [f])
+  # PKG_CHECK_MODULES([X], [ignored2])
+PKG_CHECK_MODULES([A], [
+    # AC_CHECK_LIB([ignored3], [f])
+    dnl ignored4
+    zlib
+]) dnl AC_CHECK_LIB([ignored5], [f])
+PKG_CHECK_MODULES([B], [$pkg_req_openssl zlib-static $(pkg list) libpng])
+AC_CHECK_LIB([$LIBX], [f])
+AC_CHECK_LIB([], [f])
+PKG_CHECK_MODULES([EMPTY], [])
+"#,
+        );
+        assert_eq!(
+            result,
+            pairs(&[
+                ("zlib", "system"),
+                ("zlib-static", "system"),
+                ("libpng", "system"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_autotools_duplicate_keeps_declared_version() {
+        assert_eq!(
+            autotools_deps(
+                r#"PKG_CHECK_MODULES([A], [zlib])
+PKG_CHECK_MODULES([B], [zlib >= 1.2])
+PKG_CHECK_MODULES([C], [zlib])"#
+            ),
+            pairs(&[("zlib", "1.2")])
+        );
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("configure.in"),
+            "AC_CHECK_LIB([z], [inflate])",
         )
         .unwrap();
-
-        let config = FeludaConfig::default();
-        let result = parse_autotools_dependencies(temp_dir.path(), &config);
-
-        // Just verify it doesn't crash - dependency parsing is complex
-        assert!(result.is_ok());
+        assert_eq!(
+            parse_autotools_dependencies(temp_dir.path(), &FeludaConfig::default()).unwrap(),
+            pairs(&[("z", "system")])
+        );
     }
 
     #[test]
@@ -698,5 +1037,50 @@ link:
         let dependencies = detect_c_dependencies(manifest.to_str().unwrap(), &config);
 
         assert!(dependencies.is_empty());
+    }
+
+    #[test]
+    fn resolve_c_dependencies_visits_each_package_at_its_shortest_depth() {
+        // The graph from #385: fp needs fx, fq needs fr, fr needs fx, fx needs fy. A stack walked
+        // fq -> fr -> fx before fp -> fx, so fx was marked visited at the depth limit and fy was
+        // never reported, which let a restrictive license there pass `--fail-on-restrictive`.
+        let graph: [(&str, &[&str]); 5] = [
+            ("fp", &["fx"]),
+            ("fq", &["fr"]),
+            ("fr", &["fx"]),
+            ("fx", &["fy"]),
+            ("fy", &[]),
+        ];
+        let resolve_children =
+            |name: &str, _version: &str| -> Result<Vec<(String, String)>, String> {
+                Ok(graph
+                    .iter()
+                    .find(|(package, _)| *package == name)
+                    .map(|(_, children)| {
+                        children
+                            .iter()
+                            .map(|child| ((*child).to_string(), "1.0".to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            };
+
+        for direct in [
+            vec![
+                ("fp".to_string(), "1.0".to_string()),
+                ("fq".to_string(), "1.0".to_string()),
+            ],
+            vec![
+                ("fq".to_string(), "1.0".to_string()),
+                ("fp".to_string(), "1.0".to_string()),
+            ],
+        ] {
+            let mut names: Vec<String> = resolve_c_dependencies_using(&direct, 2, resolve_children)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["fp", "fq", "fr", "fx", "fy"]);
+        }
     }
 }

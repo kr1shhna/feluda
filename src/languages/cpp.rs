@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -185,42 +185,61 @@ fn resolve_cpp_dependencies(
     package_manager: CppPackageManager,
     max_depth: u32,
 ) -> Vec<(String, String)> {
-    log(
-        LogLevel::Info,
-        &format!("Resolving C++ dependencies (including transitive up to depth {max_depth})"),
-    );
-
     let conan_project_options = if matches!(package_manager, CppPackageManager::Conan) {
         let project_dir = Path::new(project_path).parent().unwrap_or(Path::new("."));
         parse_project_conan_options(project_dir)
     } else {
         Vec::new()
     };
+    let endpoint = if matches!(package_manager, CppPackageManager::Conan) {
+        Some(conan_endpoint())
+    } else {
+        None
+    };
+    let resolve_version = |name: &str, version: &str| -> String {
+        match endpoint.as_deref() {
+            Some(base) => resolve_conan_version_at(base, name, version),
+            None => version.to_string(),
+        }
+    };
+    let resolve_children = |name: &str, version: &str| -> Result<Vec<(String, String)>, String> {
+        resolve_cpp_transitive_deps(name, version, &package_manager, &conan_project_options)
+    };
+
+    resolve_cpp_dependencies_using(direct_deps, max_depth, resolve_version, resolve_children)
+}
+
+/// [`resolve_cpp_dependencies`] with the registry and the project's options already settled, so a
+/// test can walk a graph of its own with no package manager, registry or network.
+fn resolve_cpp_dependencies_using(
+    direct_deps: &[(String, String)],
+    max_depth: u32,
+    resolve_version: impl Fn(&str, &str) -> String,
+    resolve_children: impl Fn(&str, &str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<(String, String)> {
+    log(
+        LogLevel::Info,
+        &format!("Resolving C++ dependencies (including transitive up to depth {max_depth})"),
+    );
 
     let mut all_dependencies = Vec::new();
     let mut visited = HashSet::new();
     let mut depth_stats = HashMap::new();
 
     // Add direct dependencies first
-    let endpoint = if matches!(package_manager, CppPackageManager::Conan) {
-        Some(conan_endpoint())
-    } else {
-        None
-    };
-
-    let mut to_process: Vec<(String, String, u32)> = Vec::new();
+    // FIFO, so a package is looked at its shortest distance from a direct dependency: a long path
+    // must not mark it visited before its short one is walked, which left what it needs out when it
+    // sat at `max_depth`.
+    let mut to_process: VecDeque<(String, String, u32)> = VecDeque::new();
     for (name, version) in direct_deps {
-        let resolved_version = match endpoint.as_deref() {
-            Some(base) => resolve_conan_version_at(base, name, version),
-            None => version.clone(),
-        };
+        let resolved_version = resolve_version(name, version);
         all_dependencies.push((name.clone(), resolved_version.clone()));
         visited.insert(name.clone());
-        to_process.push((name.clone(), resolved_version, 0));
+        to_process.push_back((name.clone(), resolved_version, 0));
         *depth_stats.entry(0u32).or_insert(0) += 1;
     }
 
-    while let Some((name, version, depth)) = to_process.pop() {
+    while let Some((name, version, depth)) = to_process.pop_front() {
         if depth >= max_depth {
             log(
                 LogLevel::Trace,
@@ -234,9 +253,7 @@ fn resolve_cpp_dependencies(
             &format!("Resolving transitive dependencies for: {name} (depth {depth})"),
         );
 
-        if let Ok(transitive_deps) =
-            resolve_cpp_transitive_deps(&name, &version, &package_manager, &conan_project_options)
-        {
+        if let Ok(transitive_deps) = resolve_children(&name, &version) {
             log(
                 LogLevel::Trace,
                 &format!(
@@ -249,14 +266,19 @@ fn resolve_cpp_dependencies(
 
             for (dep_name, dep_version) in transitive_deps {
                 if !visited.contains(&dep_name) {
-                    let resolved_dep_version = match endpoint.as_deref() {
-                        Some(base) => resolve_conan_version_at(base, &dep_name, &dep_version),
-                        None => dep_version,
-                    };
+                    let resolved_dep_version = resolve_version(&dep_name, &dep_version);
                     visited.insert(dep_name.clone());
                     all_dependencies.push((dep_name.clone(), resolved_dep_version.clone()));
-                    to_process.push((dep_name, resolved_dep_version, depth + 1));
+                    to_process.push_back((dep_name, resolved_dep_version, depth + 1));
                     *depth_stats.entry(depth + 1).or_insert(0) += 1;
+                } else if dep_version != UNKNOWN_CONAN_VERSION {
+                    // One recipe can name the version that another one computes.
+                    if let Some(known) = all_dependencies.iter_mut().find(|(name, version)| {
+                        *name == dep_name && version == UNKNOWN_CONAN_VERSION
+                    }) {
+                        known.1 = dep_version.clone();
+                        to_process.push_back((dep_name, dep_version, depth + 1));
+                    }
                 }
             }
         }
@@ -369,7 +391,9 @@ fn resolve_conan_transitive_at(
     };
     let mut deps = Vec::new();
     for overrides in project_options_for_package(project_options, package_name, &resolved_version) {
-        for (dep_name, dep_ver) in parse_conan_recipe_requires_with_options(&recipe, &overrides) {
+        for (dep_name, dep_ver) in
+            parse_conan_recipe_requires_with_options(&recipe, &resolved_version, &overrides)
+        {
             let resolved_dep = resolve_conan_version_at(base_url, &dep_name, &dep_ver);
             let dep = (dep_name, resolved_dep);
             if !deps.contains(&dep) {
@@ -537,7 +561,7 @@ fn parse_conanfile_txt(conanfile_path: &Path) -> Result<Vec<(String, String)>, S
             if let Some(slash_pos) = trimmed.find('/') {
                 let name = &trimmed[..slash_pos];
                 let version = &trimmed[slash_pos + 1..];
-                let clean_version = version.split('@').next().unwrap_or(version);
+                let clean_version = version.split(['@', '#']).next().unwrap_or(version).trim();
                 dependencies.push((name.to_string(), clean_version.to_string()));
             }
         }
@@ -550,49 +574,17 @@ fn parse_conanfile_py(conanfile_path: &Path) -> Result<Vec<(String, String)>, St
     let content = fs::read_to_string(conanfile_path)
         .map_err(|e| format!("Failed to read conanfile.py: {e}"))?;
 
-    // `requires = ...` takes one string, or several with or without brackets around them.
-    let attribute_regex = Regex::new(
-        r#"(?m)^[ \t]*requires[ \t]*=[ \t]*(?:\[((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^\]"'#])*)|\(((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|\((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^)"'#])*\)|[^()"'#])*)|((?:[ \t,]|"[^"\n]*"|'[^'\n]*')+))"#,
-    )
-    .map_err(|e| format!("Failed to compile requires regex: {e}"))?;
-    let string_regex = Regex::new(r#"#[^\n]*|["']([^"'\n]+)["']"#)
-        .map_err(|e| format!("Failed to compile dependency regex: {e}"))?;
-    let call_regex = Regex::new(r#"(?m)^[^#\n]*?\bself\.requires\s*\(\s*["']([^"'\n]+)["']"#)
-        .map_err(|e| format!("Failed to compile requires call regex: {e}"))?;
+    // Without a `version` in the class, `self.version` stays a computed value.
+    let version_regex = Regex::new(r#"(?m)^(?: {4}|\t)version[ \t]*=[ \t]*["']([^"'\n]+)["']"#)
+        .map_err(|e| format!("Failed to compile version regex: {e}"))?;
+    let version = version_regex
+        .captures(&content)
+        .and_then(|cap| cap.get(1))
+        .map_or("{self.version}", |version| version.as_str());
 
-    let mut references = Vec::new();
-    for attribute in attribute_regex.captures_iter(&content) {
-        if let Some(list) = attribute
-            .get(1)
-            .or_else(|| attribute.get(2))
-            .or_else(|| attribute.get(3))
-        {
-            references.extend(
-                string_regex
-                    .captures_iter(list.as_str())
-                    .filter_map(|cap| cap.get(1)),
-            );
-        }
-    }
-    references.extend(
-        call_regex
-            .captures_iter(&content)
-            .filter_map(|cap| cap.get(1)),
-    );
-
-    let mut dependencies = Vec::new();
-    for reference in references {
-        if let Some((name, version)) = reference.as_str().split_once('/') {
-            let clean_version = version.split('@').next().unwrap_or(version);
-            let dependency = (name.to_string(), clean_version.to_string());
-            // A recipe can ask for the same package in more than one branch of an `if`.
-            if !dependencies.contains(&dependency) {
-                dependencies.push(dependency);
-            }
-        }
-    }
-
-    Ok(dependencies)
+    // With no option values every branch is read: a project can get its options from a profile or
+    // from the command line too.
+    Ok(collect_conan_requires(&content, version, &HashMap::new()))
 }
 
 fn parse_cmake_dependencies(
@@ -1167,6 +1159,10 @@ fn resolve_conan_version_at(base_url: &str, package_name: &str, version: &str) -
         .unwrap_or_else(|| version.to_string())
 }
 
+/// Version of a dependency whose recipe computes it, such as `f"fmt/{fmt_version}"`. Conan Center
+/// is never asked about it.
+const UNKNOWN_CONAN_VERSION: &str = "Unknown";
+
 /// Check that a single Conan URL path segment (package name, pinned version, or revision id)
 /// contains only safe literal path characters and cannot escape its segment.
 fn is_valid_conan_segment(segment: &str) -> bool {
@@ -1179,7 +1175,10 @@ fn is_valid_conan_segment(segment: &str) -> bool {
 }
 
 fn fetch_conan_recipe_at(base_url: &str, package_name: &str, version: &str) -> Option<String> {
-    if !is_valid_conan_segment(package_name) || !is_valid_conan_segment(version) {
+    if version == UNKNOWN_CONAN_VERSION
+        || !is_valid_conan_segment(package_name)
+        || !is_valid_conan_segment(version)
+    {
         return None;
     }
 
@@ -1264,6 +1263,16 @@ fn parse_python_quoted_literal(
     if prefix.chars().any(|c| matches!(c, 'f' | 'F')) {
         return None;
     }
+    parse_python_quoted_text(line, prefix_start, quote_idx)
+}
+
+/// Like [`parse_python_quoted_literal`], but also reads an f-string and keeps its `{...}` fields.
+fn parse_python_quoted_text(
+    line: &str,
+    prefix_start: usize,
+    quote_idx: usize,
+) -> Option<(String, usize)> {
+    let prefix = &line[prefix_start..quote_idx];
     let is_raw = prefix.chars().any(|c| matches!(c, 'r' | 'R'));
     let bytes = line.as_bytes();
     let quote = *bytes.get(quote_idx)?;
@@ -1408,10 +1417,14 @@ fn update_triple_quote_state(line: &str, delim: &mut Option<&'static [u8]>) {
 /// Collect static string items from a Python RHS expression (a single string, tuple, list, or
 /// unparenthesized comma-separated tuple), spanning continuation lines while brackets are open
 /// or a line ends with `\`.
+///
+/// An item that is computed is left out. With `keep_computed`, it is kept when it starts with a
+/// string, and the computed parts are `{...}` fields, as in an f-string.
 fn collect_python_rhs_strings(
     lines: &[&str],
     start_idx: usize,
     first_rhs: &str,
+    keep_computed: bool,
 ) -> (Vec<String>, usize) {
     let mut items: Vec<String> = Vec::new();
     let mut current_item: Option<String> = None;
@@ -1469,9 +1482,12 @@ fn collect_python_rhs_strings(
                 }
                 b'"' | b'\'' => {
                     let prefix_start = python_string_prefix_start(segment, i);
-                    if let Some((literal, next_i)) =
+                    let parsed = if keep_computed {
+                        parse_python_quoted_text(segment, prefix_start, i)
+                    } else {
                         parse_python_quoted_literal(segment, prefix_start, i)
-                    {
+                    };
+                    if let Some((literal, next_i)) = parsed {
                         current_item
                             .get_or_insert_with(String::new)
                             .push_str(&literal);
@@ -1491,6 +1507,16 @@ fn collect_python_rhs_strings(
                     if j > i && j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         i = j;
                     } else {
+                        if keep_computed && !current_invalid {
+                            // `"fmt/" + version` or `"fmt/%s" % version`
+                            if let Some(item) = current_item
+                                .as_mut()
+                                .filter(|_| matches!(bytes[i], b'+' | b'%'))
+                            {
+                                item.push_str("{}");
+                            }
+                            flush_item(&mut items, &mut current_item, &mut current_invalid);
+                        }
                         current_invalid = true;
                         i += 1;
                     }
@@ -1533,7 +1559,7 @@ fn parse_conan_recipe_licenses(recipe: &str) -> Option<String> {
         };
 
         if let Some(rhs) = strip_python_assignment(line, "license") {
-            let (raw_items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
+            let (raw_items, end_idx) = collect_python_rhs_strings(&lines, i, rhs, false);
             let mut licenses: Vec<String> = Vec::new();
             for item in raw_items {
                 let trimmed = item.trim();
@@ -1572,20 +1598,19 @@ fn parse_conan_recipe_licenses(recipe: &str) -> Option<String> {
 }
 
 /// Parse a Conan package reference such as `"termcap/1.3.1"`, `"openssl/1.1.1k@user/channel"`,
-/// or `"zlib/1.2.13#rev"` into `(name, version)`.
+/// or `"zlib/1.2.13#rev"` into `(name, version)`. A `{...}` field left in the version is computed by
+/// the recipe, which makes the version [`UNKNOWN_CONAN_VERSION`].
 fn parse_conan_reference(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('{') || trimmed.contains('}') {
+    let (name, rest) = raw.trim().split_once('/')?;
+    let name = name.trim();
+    if !is_valid_conan_segment(name) {
         return None;
     }
-    let (name, rest) = trimmed.split_once('/')?;
-    let name = name.trim();
-    let version = rest.split(['@', '#']).next().unwrap_or(rest).trim();
-    if name.is_empty()
-        || version.is_empty()
-        || version.contains('/')
-        || !is_valid_conan_segment(name)
-    {
+    let mut version = rest.split(['@', '#']).next().unwrap_or(rest).trim();
+    if version.contains('{') {
+        version = UNKNOWN_CONAN_VERSION;
+    }
+    if version.is_empty() || version.contains('/') {
         return None;
     }
     Some((name.to_string(), version.to_string()))
@@ -1593,6 +1618,8 @@ fn parse_conan_reference(raw: &str) -> Option<(String, String)> {
 
 /// Extract the first positional string argument of a `self.requires(...)` call starting right
 /// after the opening `(` at `(line_idx, open_col)`.
+///
+/// Parts that the recipe computes stay in the text as `{...}` fields, as in an f-string.
 fn extract_first_call_string_arg(
     lines: &[&str],
     line_idx: usize,
@@ -1619,10 +1646,22 @@ fn extract_first_call_string_arg(
                 }
                 b'"' | b'\'' => {
                     let prefix_start = python_string_prefix_start(line, i);
-                    let (lit, next_i) = parse_python_quoted_literal(line, prefix_start, i)?;
+                    let (lit, next_i) = parse_python_quoted_text(line, prefix_start, i)?;
                     value.push_str(&lit);
                     saw_string = true;
                     i = next_i;
+                }
+                b'.' if saw_string => {
+                    let args = line[i..].strip_prefix(".format(")?;
+                    if args.split(')').next().map(str::trim) == Some("self.version") {
+                        value = value.replace("{}", "{self.version}");
+                    }
+                    return Some(value);
+                }
+                // `"fmt/" + version` or `"fmt/%s" % version`
+                b'+' | b'%' if saw_string => {
+                    value.push_str("{}");
+                    return Some(value);
                 }
                 _ => {
                     let mut j = i;
@@ -1632,8 +1671,9 @@ fn extract_first_call_string_arg(
                     if j > i && j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         i = j;
                     } else {
-                        // First argument is dynamic (e.g. variable, f-string, concatenation).
-                        return None;
+                        // `"fmt/10.2.1" if ... else "fmt/9.1.0"` counts as its first string. Other
+                        // dynamic arguments (e.g. a variable) have no name to report.
+                        return saw_string.then_some(value);
                     }
                 }
             }
@@ -2189,7 +2229,7 @@ fn parse_conan_default_options(recipe: &str) -> Vec<(String, ConanOptionValue)> 
                     }
                 }
             } else {
-                let (items, _) = collect_python_rhs_strings(&lines, i, rhs);
+                let (items, _) = collect_python_rhs_strings(&lines, i, rhs, false);
                 for item in items {
                     if let Some((key, val)) = parse_conan_kv_option(&item) {
                         defaults.push((key, val));
@@ -2701,7 +2741,7 @@ struct ConanIfFrame {
 }
 
 /// Scan `segment` (outside strings and comments) for `self.requires(...)` calls, invoking
-/// `push_ref` for each statically-resolvable reference.
+/// `push_ref` for each reference that starts with a string.
 fn scan_line_for_self_requires(
     lines: &[&str],
     line_idx: usize,
@@ -2772,14 +2812,16 @@ fn scan_line_for_self_requires(
 /// Reads both class-level `requires = ...` attributes and `self.requires(...)` calls while
 /// skipping branches that are provably false under the recipe's `default_options`, and ignoring
 /// comments, docstrings, `tool_requires` / `build_requires` / `test_requires`, component
-/// `cpp_info...requires`, and dynamic expressions such as f-strings.
+/// `cpp_info...requires`, and references whose package name is computed. `version` is the version of
+/// the package itself, for references such as `f"oatpp/{self.version}"`.
 #[cfg(test)]
 fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
-    parse_conan_recipe_requires_with_options(recipe, &HashMap::new())
+    parse_conan_recipe_requires_with_options(recipe, "1.2.3", &HashMap::new())
 }
 
 fn parse_conan_recipe_requires_with_options(
     recipe: &str,
+    version: &str,
     overrides: &HashMap<String, Option<ConanOptionValue>>,
 ) -> Vec<(String, String)> {
     let mut defaults: HashMap<String, ConanOptionValue> =
@@ -2790,6 +2832,16 @@ fn parse_conan_recipe_requires_with_options(
             None => defaults.remove(k),
         };
     }
+    collect_conan_requires(recipe, version, &defaults)
+}
+
+/// The dependencies in a `conanfile.py`, without the branches that are certainly false with these
+/// `options`. An empty map skips no branch.
+fn collect_conan_requires(
+    recipe: &str,
+    version: &str,
+    options: &HashMap<String, ConanOptionValue>,
+) -> Vec<(String, String)> {
     let lines: Vec<&str> = recipe.lines().collect();
     let mut deps: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -2800,7 +2852,7 @@ fn parse_conan_recipe_requires_with_options(
     let mut i = 0;
 
     let mut push_ref = |raw: &str| {
-        if let Some(pair) = parse_conan_reference(raw) {
+        if let Some(pair) = parse_conan_reference(&raw.replace("{self.version}", version)) {
             if seen.insert(pair.clone()) {
                 deps.push(pair);
             }
@@ -2833,10 +2885,10 @@ fn parse_conan_recipe_requires_with_options(
                     collect_python_branch_header(&lines, i, after_kw)
                 {
                     let eval = || {
-                        if defaults.is_empty() {
+                        if options.is_empty() {
                             None
                         } else {
-                            eval_conan_condition(&cond, &defaults)
+                            eval_conan_condition(&cond, options)
                         }
                     };
                     match kind {
@@ -2929,7 +2981,7 @@ fn parse_conan_recipe_requires_with_options(
 
         if at_statement_start {
             if let Some(rhs) = strip_python_assignment(line, "requires") {
-                let (items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
+                let (items, end_idx) = collect_python_rhs_strings(&lines, i, rhs, true);
                 if !skipping {
                     for item in items {
                         push_ref(&item);
@@ -3136,6 +3188,31 @@ cmake
     }
 
     #[test]
+    fn test_parse_conan_project_strips_recipe_revision() {
+        let temp_dir = TempDir::new().unwrap();
+        let txt = temp_dir.path().join("conanfile.txt");
+        fs::write(
+            &txt,
+            "[requires]\nreadline/8.2#1234567890abcdef\nzlib/1.3.1@user/channel#abcdef\nfmt/10.2.1 # pinned\n",
+        )
+        .unwrap();
+        let expected = [("readline", "8.2"), ("zlib", "1.3.1"), ("fmt", "10.2.1")]
+            .map(|(name, version)| (name.to_string(), version.to_string()));
+        assert_eq!(parse_conanfile_txt(&txt).unwrap(), expected);
+
+        for body in [
+            "    requires = \"readline/8.2#1234567890abcdef\", \"zlib/1.3.1@user/channel#abcdef\"\n",
+            "    def requirements(self):\n        self.requires(\"readline/8.2#1234567890abcdef\")\n        self.requires(\"zlib/1.3.1@user/channel#abcdef\")\n",
+        ] {
+            assert_eq!(
+                conanfile_py_dependencies(body),
+                ["readline/8.2", "zlib/1.3.1"],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_conanfile_py_requires_attribute() {
         for body in [
             "    requires = [\"zlib/1.2.13\", \"fmt/10.2.1\"]\n",
@@ -3171,6 +3248,51 @@ cmake
                 "{body}{dependencies:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_computed_versions() {
+        for (reference, expected) in [
+            (r#"f"fmt/{FMT_VERSION}""#, Some("fmt/Unknown")),
+            (r#"f'fmt/{FMT_VERSION}@user/stable'"#, Some("fmt/Unknown")),
+            (r#"f"fmt/{VERSIONS['fmt']}""#, Some("fmt/Unknown")),
+            (r#"f"fmt/[>={FMT_MIN} <11]""#, Some("fmt/Unknown")),
+            (r#""fmt/{}".format(FMT_VERSION)"#, Some("fmt/Unknown")),
+            (r#""fmt/%s" % FMT_VERSION"#, Some("fmt/Unknown")),
+            (r#""fmt/" + FMT_VERSION"#, Some("fmt/Unknown")),
+            // Nothing is computed in these.
+            (r#"f"fmt/10.2.1""#, Some("fmt/10.2.1")),
+            (
+                r#""fmt/10.2.1" if NEW else "fmt/9.1.0""#,
+                Some("fmt/10.2.1"),
+            ),
+            (r#"f"fmt/[>=10 <11]""#, Some("fmt/[>=10 <11]")),
+            // The name is not in the text.
+            (r#"f"{NAME}/10.2.1""#, None),
+            (r#""%s/%s" % (NAME, FMT_VERSION)"#, None),
+        ] {
+            for body in [
+                format!("    def requirements(self):\n        self.requires({reference}, force=True)\n        self.requires(\"zlib/1.3.1\")\n"),
+                format!("    def requirements(self):\n        self.requires(\n            {reference}\n        )\n        self.requires(\"zlib/1.3.1\")\n"),
+                format!("    requires = [{reference}, \"zlib/1.3.1\"]\n"),
+                format!("    requires = {reference}, \"zlib/1.3.1\"\n"),
+            ] {
+                let expected: Vec<&str> = expected.into_iter().chain(["zlib/1.3.1"]).collect();
+                assert_eq!(conanfile_py_dependencies(&body), expected, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_self_version() {
+        let requirements =
+            "    def requirements(self):\n        self.requires(f\"core/{self.version}\")\n";
+        assert_eq!(
+            conanfile_py_dependencies(&format!("    version = \"1.4.0\"\n\n{requirements}")),
+            ["core/1.4.0"]
+        );
+        // `set_version()` or the command line gives the version.
+        assert_eq!(conanfile_py_dependencies(requirements), ["core/Unknown"]);
     }
 
     #[test]
@@ -3320,8 +3442,69 @@ class SampleConan(ConanFile):
                 ("openssl".to_string(), "1.1.1k".to_string()),
                 ("termcap".to_string(), "1.3.1".to_string()),
                 ("ncurses".to_string(), "6.4".to_string()),
+                ("dynamic".to_string(), "1.2.3".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_conan_recipe_requires_computed_versions() {
+        // Most of these are from recipes on Conan Center.
+        for (argument, expected) in [
+            (r#"f"oatpp/{self.version}""#, Some(("oatpp", "1.2.3"))),
+            (r#"F'oatpp/{self.version}'"#, Some(("oatpp", "1.2.3"))),
+            (
+                r#"f"oatpp/{self.version}@user/stable""#,
+                Some(("oatpp", "1.2.3")),
+            ),
+            (
+                r#""magnum/{}".format(self.version)"#,
+                Some(("magnum", "1.2.3")),
+            ),
+            (r#"f"qt/[>=5.15 <7]""#, Some(("qt", "[>=5.15 <7]"))),
+            (r#"f"boost/1.85.0""#, Some(("boost", "1.85.0"))),
+            (r#"f"fmt/{fmt_version}""#, Some(("fmt", "Unknown"))),
+            (
+                r#"f"bx/{self._bx_version[self.version]}""#,
+                Some(("bx", "Unknown")),
+            ),
+            (
+                r#"f"abseil/[>={abseil_lower_bound} <=20250127.0]""#,
+                Some(("abseil", "Unknown")),
+            ),
+            (
+                r#""spirv-headers/{}".format(self._spirv_headers_version)"#,
+                Some(("spirv-headers", "Unknown")),
+            ),
+            (r#""fmt/" + fmt_version"#, Some(("fmt", "Unknown"))),
+            (r#""fmt/%s" % fmt_version"#, Some(("fmt", "Unknown"))),
+            // The name is not in the text.
+            ("fmt_ref", None),
+            (r#"f"{name}/{self.version}""#, None),
+            (r#""{}/{}".format(name, self.version)"#, None),
+        ] {
+            let recipe = format!(
+                "class SampleConan(ConanFile):\n    def requirements(self):\n        \
+                 self.requires({argument}, transitive_headers=True)\n        \
+                 self.requires(\n            {argument},\n        )\n"
+            );
+            let expected: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+                .collect();
+            assert_eq!(parse_conan_recipe_requires(&recipe), expected, "{argument}");
+        }
+
+        let switched_off = r#"
+class SampleConan(ConanFile):
+    default_options = {"with_fmt": False}
+
+    def requirements(self):
+        if self.options.with_fmt:
+            self.requires(f"fmt/{fmt_version}")
+            self.requires(f"oatpp/{self.version}")
+"#;
+        assert!(parse_conan_recipe_requires(switched_off).is_empty());
     }
 
     #[test]
@@ -3921,7 +4104,7 @@ class LibcurlConan(ConanFile):
         for overrides in
             project_options_for_package(&parse_conanfile_py_options(&project), "libcurl", "8.6.0")
         {
-            for (name, _) in parse_conan_recipe_requires_with_options(recipe, &overrides) {
+            for (name, _) in parse_conan_recipe_requires_with_options(recipe, "8.6.0", &overrides) {
                 names.insert(name);
             }
         }
@@ -4012,5 +4195,52 @@ class LibcurlConan(ConanFile):
             libcurl_tls_packages("{}", &many),
             ["mbedtls", "openssl", "wolfssl"]
         );
+    }
+
+    #[test]
+    fn resolve_cpp_dependencies_visits_each_package_at_its_shortest_depth() {
+        // The same graph through a Conan project: fp needs fx, fq needs fr, fr needs fx, fx needs
+        // fy. A stack walked fr's fx first and marked it visited at the depth limit, so fy could
+        // never be seen.
+        let graph: [(&str, &[&str]); 5] = [
+            ("fp", &["fx"]),
+            ("fq", &["fr"]),
+            ("fr", &["fx"]),
+            ("fx", &["fy"]),
+            ("fy", &[]),
+        ];
+        let resolve_version = |_name: &str, version: &str| version.to_string();
+        let resolve_children =
+            |name: &str, _version: &str| -> Result<Vec<(String, String)>, String> {
+                Ok(graph
+                    .iter()
+                    .find(|(package, _)| *package == name)
+                    .map(|(_, children)| {
+                        children
+                            .iter()
+                            .map(|child| ((*child).to_string(), "1.0".to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            };
+
+        for direct in [
+            vec![
+                ("fp".to_string(), "1.0".to_string()),
+                ("fq".to_string(), "1.0".to_string()),
+            ],
+            vec![
+                ("fq".to_string(), "1.0".to_string()),
+                ("fp".to_string(), "1.0".to_string()),
+            ],
+        ] {
+            let mut names: Vec<String> =
+                resolve_cpp_dependencies_using(&direct, 2, resolve_version, resolve_children)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+            names.sort();
+            assert_eq!(names, ["fp", "fq", "fr", "fx", "fy"]);
+        }
     }
 }
