@@ -16,6 +16,7 @@
 //!    package, and any other computed version is reported as `Unknown` without a request.
 //! 7. A version range and `{self.version}` together: the recipe gets the version that the range
 //!    resolves to, not the range.
+//! 8. Options set in the project's `configure()` choosing the transitive dependencies (#368).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -89,6 +90,31 @@ const CAIRO_RECIPE: &str = r#"from conan import ConanFile
 class CairoConan(ConanFile):
     name = "cairo"
     license = ("LGPL-2.1-only", "MPL-1.1")
+"#;
+
+const LIBCURL_RECIPE: &str = r#"from conan import ConanFile
+
+
+class LibcurlConan(ConanFile):
+    name = "libcurl"
+    license = "curl"
+    default_options = {
+        "with_ssl": "openssl",
+    }
+
+    def requirements(self):
+        if self.options.with_ssl == "openssl":
+            self.requires("openssl/3.2.1")
+        elif self.options.with_ssl == "wolfssl":
+            self.requires("wolfssl/5.6.6")
+"#;
+
+const WOLFSSL_RECIPE: &str = r#"from conan import ConanFile
+
+
+class WolfsslConan(ConanFile):
+    name = "wolfssl"
+    license = "GPL-2.0-or-later"
 "#;
 
 const OATPP_OPENSSL_RECIPE: &str = r#"from conan import ConanFile
@@ -278,6 +304,22 @@ fn serve(mut stream: TcpStream) {
             ),
             "/v2/conans/bx/1.18.0/_/_/revisions/aaaaaaaaaaaaaaaa/files/conanfile.py" => {
                 ("200 OK", "text/plain", BX_RECIPE)
+            }
+            "/v2/conans/libcurl/8.6.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"bbbbbbbbbbbbbbbb"}"#,
+            ),
+            "/v2/conans/libcurl/8.6.0/_/_/revisions/bbbbbbbbbbbbbbbb/files/conanfile.py" => {
+                ("200 OK", "text/plain", LIBCURL_RECIPE)
+            }
+            "/v2/conans/wolfssl/5.6.6/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"cccccccccccccccc"}"#,
+            ),
+            "/v2/conans/wolfssl/5.6.6/_/_/revisions/cccccccccccccccc/files/conanfile.py" => {
+                ("200 OK", "text/plain", WOLFSSL_RECIPE)
             }
             _ => ("404 Not Found", "text/plain", ""),
         }
@@ -517,4 +559,45 @@ class App(ConanFile):
         assert_eq!(entry["license"], license, "{name}");
     }
     assert_eq!(entries.len(), 5, "unexpected report: {entries:#?}");
+}
+
+#[test]
+fn conanfile_py_configure_options_choose_the_transitive_dependencies() {
+    let stub = ConanStub::start();
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let home = dir.path().join("home");
+    let project = dir.path().join("conan-project");
+    fs::create_dir_all(&home).expect("failed to create home dir");
+    fs::create_dir_all(&project).expect("failed to create project dir");
+    fs::write(
+        project.join("conanfile.py"),
+        r#"from conan import ConanFile
+
+class App(ConanFile):
+    requires = "libcurl/8.6.0"
+
+    def configure(self):
+        self.options["libcurl/*"].with_ssl = "wolfssl"
+"#,
+    )
+    .expect("failed to write conanfile.py");
+
+    let output = run_feluda(&home, &project, &stub, &["--fail-on-restrictive"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for GPL-2.0-or-later wolfssl\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let entries = parse_report(&output);
+    assert_eq!(
+        find_entry(&entries, "wolfssl")["license"],
+        "GPL-2.0-or-later"
+    );
+    assert!(
+        entries.iter().all(|entry| entry["name"] != "openssl"),
+        "openssl is not used: {entries:#?}"
+    );
 }
