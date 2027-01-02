@@ -511,11 +511,7 @@ fn autotools_arguments(content: &str, macro_name: &str) -> Vec<Vec<String>> {
         }
         let rest = content[index + macro_name.len()..].trim_start();
         if let Some(arguments) = rest.strip_prefix('(') {
-            let needed = if macro_name == "PKG_CHECK_MODULES" {
-                2
-            } else {
-                1
-            };
+            let needed = if macro_name == "AC_CHECK_LIB" { 1 } else { 2 };
             if let Some(parsed) = parse_autotools_arguments(arguments, needed) {
                 calls.push(parsed);
             }
@@ -690,6 +686,19 @@ fn parse_autotools_dependencies(
         if let Some(library) = args.first() {
             let name = clean_autotools_name(library);
             if is_known_autotools_name(name) {
+                add_autotools_dependency(
+                    &mut dependencies,
+                    (name.to_string(), "system".to_string()),
+                );
+            }
+        }
+    }
+
+    for args in autotools_arguments(&content, "AC_SEARCH_LIBS") {
+        if let Some(libraries) = args.get(1) {
+            let name = clean_autotools_name(libraries);
+            // Several names are alternatives, and configure.ac does not say which one is used.
+            if is_known_autotools_name(name) && !name.contains(char::is_whitespace) {
                 add_autotools_dependency(
                     &mut dependencies,
                     (name.to_string(), "system".to_string()),
@@ -943,6 +952,38 @@ PKG_CHECK_MODULES([EMPTY], [])
                 ("zlib", "system"),
                 ("zlib-static", "system"),
                 ("libpng", "system"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_autotools_search_libs() {
+        let result = autotools_deps(
+            r#"AC_SEARCH_LIBS([seccomp_init], [seccomp])
+AC_SEARCH_LIBS(cap_init, cap, [], [AC_MSG_ERROR([no, libcap])])
+AC_SEARCH_LIBS([sd_notify], [[systemd]])
+AC_SEARCH_LIBS([cap_get_proc], [
+    cap
+])
+AC_SEARCH_LIBS([tputs], [tinfo ncurses curses])
+AC_SEARCH_LIBS([clock_gettime], [[rt] [posix4]])
+AC_SEARCH_LIBS([f], [$LIBX])
+AC_SEARCH_LIBS([f], [known $LIBX])
+AC_SEARCH_LIBS([f], [])
+AC_SEARCH_LIBS([f])
+dnl AC_SEARCH_LIBS([f], [ignored1])
+# AC_SEARCH_LIBS([f], [ignored2])
+AC_CHECK_LIB([z], [inflate])
+AC_SEARCH_LIBS([inflate], [z])
+"#,
+        );
+        assert_eq!(
+            result,
+            pairs(&[
+                ("z", "system"),
+                ("seccomp", "system"),
+                ("cap", "system"),
+                ("systemd", "system"),
             ])
         );
     }

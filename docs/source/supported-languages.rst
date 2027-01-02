@@ -96,7 +96,7 @@ Feluda currently supports projects written in these ecosystems:
      - npm, pnpm, yarn, bun; npm/yarn/pnpm workspaces supported
    * - C
      - ``configure.ac``, ``configure.in``, ``Makefile``
-     - Libraries the build declares (``PKG_CHECK_MODULES``, ``AC_CHECK_LIB``, ``-l`` flags), plus what their pkg-config files require. A Makefile that links nothing reports nothing
+     - Libraries the build declares (``PKG_CHECK_MODULES``, ``AC_CHECK_LIB``, ``AC_SEARCH_LIBS``, ``-l`` flags), plus what their pkg-config files require. A Makefile that links nothing reports nothing
    * - C++
      - ``vcpkg.json``, ``conanfile.txt``, ``conanfile.py``, ``CMakeLists.txt``, ``MODULE.bazel``
      - vcpkg, Conan, CMake, Bazel
